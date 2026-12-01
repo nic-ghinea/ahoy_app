@@ -70,5 +70,7 @@
 	<string>This app needs Bluetooth to control the Combat Robot.</string>
 	<key>NSBluetoothPeripheralUsageDescription</key>
 	<string>This app needs Bluetooth to control the Combat Robot.</string>
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>This app uses your device compass heading to steer the robot toward that direction.</string>
 </dict>
 </plist>

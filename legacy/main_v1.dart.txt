@@ -1,0 +1,2109 @@
+import 'dart:async';
+import 'dart:io';
+import 'dart:math' as math;
+import 'package:material_ui/material_ui.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_blue_plus/flutter_blue_plus.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:image_picker/image_picker.dart';
+
+// --- GLOBAL SETTINGS STATE (ROBOT) ---
+class RobotConfig {
+  // Throttle (Speed + Trim)
+  static double throttleSlow = 0.8;
+  static double throttleFast = 1.0;
+  static double throttleTrimLeft = 1.0;
+  static double throttleTrimRight = 1.0;
+  
+  // Steering (Speed + Trim)
+  static double steerSlow = 0.65;
+  static double steerFast = 1.0;
+  static double turnTrimLeft = 1.0;
+  static double turnTrimRight = 1.0;
+  
+  // Motor Inversion & Drivetrain
+  static bool invertLeft = false;
+  static bool invertRight = false;
+  static bool swapMotors = false; // Swap left/right N20 outputs
+  static bool invertTurnLeft = false;  // Reverse left motor only while steering
+  static bool invertTurnRight = false; // Reverse right motor only while steering
+  static double minDrivePower = 0.15; 
+  static double turnSensitivity = 1.15;
+  
+  // Active Braking (Reverse pulse on joystick release)
+  static bool activeBraking = false;
+  static double brakePower = 0.6; // 10% to 100% reverse power
+  static double brakeDurationMs = 80; // 20ms to 250ms pulse duration
+  static bool brakeScaleWithSpeed = true; // Scale brake power with previous driving speed
+  
+  // Weapons
+  static double weaponIdle = 600;
+  static double weaponActive = 950; 
+
+  // Heading & Compass Control (App-Side PID + Damper)
+  static bool invertHeading = false;
+  static double headingAutoSpeed = 0.65;
+  static bool headingTurnInPlace = true;
+  static double headingKp = 0.012;
+  static double headingKi = 0.002;
+  static double headingKd = 0.008;
+  static double headingDeadband = 4.0;
+  static double headingMaxTurn = 0.60;
+  
+  static List<String> availablePresets = ['Default'];
+
+  static Future<void> init() async {
+    final prefs = await SharedPreferences.getInstance();
+    availablePresets = prefs.getStringList('presets') ?? ['Default'];
+  }
+
+  static Future<void> saveToPrefs(String name) async {
+    if (name.trim().isEmpty) return;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setStringList('preset_$name', [
+      throttleSlow.toString(),
+      throttleFast.toString(),
+      throttleTrimLeft.toString(),
+      throttleTrimRight.toString(),
+      steerSlow.toString(),
+      steerFast.toString(),
+      turnTrimLeft.toString(),
+      turnTrimRight.toString(),
+      turnSensitivity.toString(), 
+      minDrivePower.toString(),
+      weaponIdle.toString(), 
+      weaponActive.toString(),
+      invertLeft.toString(),  
+      invertRight.toString(),
+      swapMotors.toString(),
+      invertTurnLeft.toString(),
+      invertTurnRight.toString(),
+      activeBraking.toString(),
+      brakePower.toString(),
+      brakeDurationMs.toString(),
+      brakeScaleWithSpeed.toString(),
+      invertHeading.toString(),
+      headingAutoSpeed.toString(),
+      headingTurnInPlace.toString(),
+      headingKp.toString(),
+      headingKi.toString(),
+      headingKd.toString(),
+      headingDeadband.toString(),
+      headingMaxTurn.toString(),
+    ]);
+    
+    if (!availablePresets.contains(name)) { 
+      availablePresets.add(name); 
+      await prefs.setStringList('presets', availablePresets); 
+    }
+  }
+
+  static Future<void> loadFromPrefs(String name) async {
+    final prefs = await SharedPreferences.getInstance();
+    List<String>? data = prefs.getStringList('preset_$name');
+    
+    if (data != null && data.length >= 14) {
+      throttleSlow = double.parse(data[0]);
+      throttleFast = double.parse(data[1]);
+      throttleTrimLeft = double.parse(data[2]);
+      throttleTrimRight = double.parse(data[3]);
+      steerSlow = double.parse(data[4]);
+      steerFast = double.parse(data[5]);
+      turnTrimLeft = double.parse(data[6]);
+      turnTrimRight = double.parse(data[7]);
+      turnSensitivity = double.parse(data[8]);
+      minDrivePower = double.parse(data[9]);
+      weaponIdle = double.parse(data[10]);
+      weaponActive = double.parse(data[11]);
+      invertLeft = data[12] == 'true';
+      invertRight = data[13] == 'true';
+      swapMotors = data.length >= 15 && data[14] == 'true';
+      invertTurnLeft = data.length >= 16 && data[15] == 'true';
+      invertTurnRight = data.length >= 17 && data[16] == 'true';
+      activeBraking = data.length >= 18 && data[17] == 'true';
+      brakePower = data.length >= 19 ? double.parse(data[18]) : 0.6;
+      brakeDurationMs = data.length >= 20 ? double.parse(data[19]) : 80;
+      brakeScaleWithSpeed = data.length >= 21 ? (data[20] == 'true') : true;
+      invertHeading = data.length >= 22 && data[21] == 'true';
+      headingAutoSpeed = data.length >= 23 ? double.parse(data[22]) : 0.65;
+      headingTurnInPlace = data.length >= 24 ? (data[23] == 'true') : true;
+      headingKp = data.length >= 25 ? double.parse(data[24]) : 0.012;
+      headingKi = data.length >= 26 ? double.parse(data[25]) : 0.002;
+      headingKd = data.length >= 27 ? double.parse(data[26]) : 0.008;
+      headingDeadband = data.length >= 28 ? double.parse(data[27]) : 4.0;
+      headingMaxTurn = data.length >= 29 ? double.parse(data[28]) : 0.60;
+    }
+  }
+}
+
+// --- GLOBAL SETTINGS STATE (APP APPEARANCE) ---
+class AppConfig {
+  static Color backgroundColor = const Color(0xFF121212); // Default dark
+  static String? backgroundImagePath;
+  static Color accentColor = Colors.lightBlueAccent;
+
+  static Future<void> init() async {
+    final prefs = await SharedPreferences.getInstance();
+    if (prefs.containsKey('app_bg_color')) {
+      backgroundColor = Color(prefs.getInt('app_bg_color')!);
+    }
+    if (prefs.containsKey('app_acc_color')) {
+      accentColor = Color(prefs.getInt('app_acc_color')!);
+    }
+    backgroundImagePath = prefs.getString('app_bg_image');
+  }
+
+  static Future<void> save() async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setInt('app_bg_color', backgroundColor.toARGB32());
+    await prefs.setInt('app_acc_color', accentColor.toARGB32());
+    if (backgroundImagePath != null) {
+      await prefs.setString('app_bg_image', backgroundImagePath!);
+    } else {
+      await prefs.remove('app_bg_image');
+    }
+  }
+}
+
+void main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  FlutterBluePlus.setLogLevel(LogLevel.info, color: true);
+  
+  await RobotConfig.init();
+  await AppConfig.init(); // Load visual preferences
+
+  SystemChrome.setPreferredOrientations([
+    DeviceOrientation.landscapeRight,
+    DeviceOrientation.landscapeLeft,
+  ]).then((_) {
+    runApp(const RobotControllerApp());
+  });
+}
+
+class RobotControllerApp extends StatelessWidget {
+  const RobotControllerApp({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return MaterialApp(
+      title: 'Combat Robot Controller',
+      debugShowCheckedModeBanner: false, 
+      theme: ThemeData(
+        colorScheme: ColorScheme.fromSeed(seedColor: Colors.deepPurple, brightness: Brightness.dark),
+        useMaterial3: true,
+      ),
+      home: const ControllerScreen(),
+    );
+  }
+}
+
+class ControllerScreen extends StatefulWidget {
+  const ControllerScreen({super.key});
+
+  @override
+  State<ControllerScreen> createState() => _ControllerScreenState();
+}
+
+class _ControllerScreenState extends State<ControllerScreen> {
+  BluetoothDevice? _connectedDevice; 
+  BluetoothCharacteristic? _writeCharacteristic;
+  BluetoothCharacteristic? _telemetryCharacteristic;
+  Timer? _telemetryPollTimer;
+  bool _isConnected = false;
+  String _connectedDeviceName = "";
+
+  final String serviceUuid = "4fafc201-1fb5-459e-8fcc-c5c9c331914b";
+  final String charUuid = "beb5483e-36e1-4688-b7f5-ea07361b26a8";
+  final String telemetryCharUuid = "beb5483e-36e1-4688-b7f5-ea07361b26a9";
+
+  static const EventChannel _headingChannel = EventChannel('com.example.robot_controller/heading');
+  StreamSubscription<dynamic>? _headingSub;
+  StreamSubscription<List<int>>? _telemetrySub;
+
+  // Heading & Compass State
+  bool _headingMode = true;
+  bool _followPhoneHeading = false;
+  bool _autoDriveGo = false;
+  double _knobThrottle = 0.0;
+  Offset _knobPuckOffset = Offset.zero;
+  double? _phoneHeadingDeg;
+  double _manualTargetHeadingDeg = 0.0;
+  double _headingOffsetDeg = 0.0;
+  double? _rawBotHeadingDeg;
+  double _botPitchDeg = 0.0;
+  double _botRollDeg = 0.0;
+  bool _botBnoReady = false;
+  bool _botHasSample = false;
+  bool _botUseGameRv = false;
+  int _botAcc = 0;
+  final ValueNotifier<int> _telemetryTick = ValueNotifier<int>(0);
+
+  // App-side PID + Damper State
+  double _pidIntegral = 0.0;
+  double _filteredYawRate = 0.0;
+  double? _lastBotHeadingForRate;
+  DateTime? _lastBotTelemetryTime;
+  DateTime? _lastPidUpdateTime;
+  double _lastHeadingError = 0.0;
+
+  double joyThrottle = 0.0; 
+  double joySteer = 0.0;    
+  bool weaponActive = false;
+
+  Timer? _heartbeatTimer;
+
+  // Active Braking State
+  double _lastVl = 0.0;
+  double _lastVr = 0.0;
+  DateTime? _brakeStartTime;
+  double _brakeDirL = 0.0;
+  double _brakeDirR = 0.0;
+  double _activeBrakePowerL = 0.0;
+  double _activeBrakePowerR = 0.0;
+
+  // --- LAYOUT EDITING STATE ---
+  bool isEditingLayout = false;
+  bool _layoutInitialized = false;
+  Offset throttlePos = Offset.zero;
+  Offset weaponPos = Offset.zero;
+  Offset steerPos = Offset.zero;
+
+  // Per-control size multiplier and 90° rotation count
+  static const List<String> _controlKeys = ['throttle', 'weapon', 'steer'];
+  final Map<String, double> controlScale = {'throttle': 1.0, 'weapon': 1.0, 'steer': 1.0};
+  final Map<String, int> controlTurns = {'throttle': 0, 'weapon': 0, 'steer': 0};
+  static const double _minScale = 0.5, _maxScale = 2.0;
+
+  @override
+  void initState() {
+    super.initState();
+    _startHeadingListener();
+    // 20ms Polling rate (50Hz) for low latency and fast active braking response
+    _heartbeatTimer = Timer.periodic(const Duration(milliseconds: 20), (_) {
+      if (_isConnected) _calculateAndSend();
+    });
+  }
+
+  void _startHeadingListener() {
+    _headingSub = _headingChannel.receiveBroadcastStream().listen(
+      (dynamic event) {
+        if (!mounted || event is! num) return;
+        final double heading = _normalizeDeg360(event.toDouble());
+        setState(() {
+          _phoneHeadingDeg = heading;
+        });
+      },
+      onError: (Object error) {
+        debugPrint("Compass heading unavailable: $error");
+      },
+    );
+  }
+
+  double _normalizeDeg360(double deg) {
+    double r = deg % 360.0;
+    return r < 0 ? r + 360.0 : r;
+  }
+
+  double _normalizeDeg180(double deg) {
+    double r = (deg + 180.0) % 360.0;
+    if (r < 0) r += 360.0;
+    return r - 180.0;
+  }
+
+  double get _effectiveWorldTargetHeading {
+    if (_followPhoneHeading && _phoneHeadingDeg != null) {
+      return _phoneHeadingDeg!;
+    }
+    return _manualTargetHeadingDeg;
+  }
+
+  double? get _botWorldHeadingDeg {
+    if (!_botHasSample || _rawBotHeadingDeg == null) return null;
+    final double raw = RobotConfig.invertHeading ? _normalizeDeg360(-_rawBotHeadingDeg!) : _rawBotHeadingDeg!;
+    return _normalizeDeg360(raw + _headingOffsetDeg);
+  }
+
+  void _resetPidState() {
+    _pidIntegral = 0.0;
+    _filteredYawRate = 0.0;
+    _lastPidUpdateTime = null;
+    _lastHeadingError = 0.0;
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (!_layoutInitialized) {
+      _setDefaultPositions();
+      _loadCustomLayout(); 
+      _layoutInitialized = true;
+    }
+  }
+
+  void _setDefaultPositions() {
+    final size = MediaQuery.of(context).size;
+    setState(() {
+      throttlePos = Offset(40, size.height / 2 - 145);
+      weaponPos = Offset(size.width - 160, 30); 
+      steerPos = Offset(size.width - 290, size.height - 140); 
+      for (final k in _controlKeys) { controlScale[k] = 1.0; controlTurns[k] = 0; }
+    });
+  }
+
+  Future<void> _loadCustomLayout() async {
+    final prefs = await SharedPreferences.getInstance();
+    if (!mounted) return;
+    setState(() {
+      if (prefs.containsKey('layout_tX')) {
+        throttlePos = Offset(prefs.getDouble('layout_tX')!, prefs.getDouble('layout_tY')!);
+        steerPos = Offset(prefs.getDouble('layout_sX')!, prefs.getDouble('layout_sY')!);
+        weaponPos = Offset(prefs.getDouble('layout_wX')!, prefs.getDouble('layout_wY')!);
+      }
+      for (final k in _controlKeys) {
+        controlScale[k] = prefs.getDouble('layout_scale_$k') ?? 1.0;
+        controlTurns[k] = prefs.getInt('layout_turns_$k') ?? 0;
+      }
+    });
+  }
+
+  Future<void> _saveCustomLayout() async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setDouble('layout_tX', throttlePos.dx);
+    await prefs.setDouble('layout_tY', throttlePos.dy);
+    await prefs.setDouble('layout_sX', steerPos.dx);
+    await prefs.setDouble('layout_sY', steerPos.dy);
+    await prefs.setDouble('layout_wX', weaponPos.dx);
+    await prefs.setDouble('layout_wY', weaponPos.dy);
+    for (final k in _controlKeys) {
+      await prefs.setDouble('layout_scale_$k', controlScale[k]!);
+      await prefs.setInt('layout_turns_$k', controlTurns[k]!);
+    }
+  }
+
+  @override
+  void dispose() {
+    _heartbeatTimer?.cancel();
+    _telemetryPollTimer?.cancel();
+    _headingSub?.cancel();
+    _telemetrySub?.cancel();
+    _telemetryTick.dispose();
+    super.dispose();
+  }
+
+  // --- SETTINGS MENU (CENTERED POPUP) ---
+  void _showSettingsMenu() {
+    showDialog(
+      context: context,
+      builder: (context) {
+        return Dialog(
+          backgroundColor: Colors.grey[900],
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+          elevation: 10,
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 400),
+            child: Padding(
+              padding: const EdgeInsets.all(20.0),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const Text("SETTINGS", style: TextStyle(color: Colors.white, fontSize: 18, fontWeight: FontWeight.bold, letterSpacing: 2)),
+                  const SizedBox(height: 25),
+                  
+                  // Robot Settings Button
+                  ListTile(
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(15)),
+                    tileColor: Colors.black45,
+                    leading: const CircleAvatar(backgroundColor: Colors.deepPurple, child: Icon(Icons.precision_manufacturing, color: Colors.white)),
+                    title: const Text("Robot Settings", style: TextStyle(color: Colors.white, fontSize: 16, fontWeight: FontWeight.w600)),
+                    subtitle: const Text("Tune throttle, steering & presets", style: TextStyle(color: Colors.white54, fontSize: 12)),
+                    onTap: () async {
+                      Navigator.pop(context); // Dismiss the popup
+                      final result = await Navigator.push(context, MaterialPageRoute(builder: (context) => const SettingsScreen()));
+                      if (result == true) _setDefaultPositions();
+                    },
+                  ),
+                  
+                  const SizedBox(height: 15),
+                  
+                  // App Settings Button
+                  ListTile(
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(15)),
+                    tileColor: Colors.black45,
+                    leading: const CircleAvatar(backgroundColor: Colors.pinkAccent, child: Icon(Icons.color_lens, color: Colors.white)),
+                    title: const Text("App Settings", style: TextStyle(color: Colors.white, fontSize: 16, fontWeight: FontWeight.w600)),
+                    subtitle: const Text("Customize colors & backgrounds", style: TextStyle(color: Colors.white54, fontSize: 12)),
+                    onTap: () async {
+                      Navigator.pop(context); // Dismiss the popup
+                      await Navigator.push(context, MaterialPageRoute(builder: (context) => const AppSettingsScreen()));
+                      setState(() {}); // Rebuild to apply new visual settings
+                    },
+                  ),
+
+                  const SizedBox(height: 15),
+
+                  // Sensor Pose Calibration Button
+                  ListTile(
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(15)),
+                    tileColor: Colors.black45,
+                    leading: const CircleAvatar(backgroundColor: Colors.cyan, child: Icon(Icons.tune, color: Colors.white)),
+                    title: const Text("Sensor Pose Calibration", style: TextStyle(color: Colors.white, fontSize: 16, fontWeight: FontWeight.w600)),
+                    subtitle: const Text("Capture BNO085 mounting pose & persist", style: TextStyle(color: Colors.white54, fontSize: 12)),
+                    onTap: () {
+                      Navigator.pop(context);
+                      _showCalibrationDialog();
+                    },
+                  ),
+                ],
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  void _showCalibrationDialog() {
+    showDialog(
+      context: context,
+      builder: (ctx) {
+        return Dialog(
+          backgroundColor: Colors.grey[900],
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 460),
+            child: ValueListenableBuilder<int>(
+              valueListenable: _telemetryTick,
+              builder: (context, _, _) {
+                final double? yaw = _botWorldHeadingDeg;
+                final bool ready = _botBnoReady && _botHasSample;
+                final String accLabel = switch (_botAcc) {
+                  0 => "0/3 Unreliable",
+                  1 => "1/3 Low",
+                  2 => "2/3 Medium",
+                  _ => "3/3 High",
+                };
+
+                return Padding(
+                  padding: const EdgeInsets.all(20),
+                  child: SingleChildScrollView(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          children: [
+                            const Icon(Icons.tune, color: Colors.cyanAccent),
+                            const SizedBox(width: 10),
+                            const Expanded(
+                              child: Text(
+                                "SENSOR INSTALLATION POSE",
+                                style: TextStyle(color: Colors.white, fontSize: 16, fontWeight: FontWeight.bold, letterSpacing: 1.2),
+                              ),
+                            ),
+                            IconButton(
+                              icon: const Icon(Icons.close, color: Colors.white54),
+                              onPressed: () => Navigator.pop(ctx),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 6),
+                        const Text(
+                          "Place the robot flat facing forward, then capture its 3D mounting pose.",
+                          style: TextStyle(color: Colors.white60, fontSize: 12),
+                        ),
+                        const SizedBox(height: 14),
+                        Container(
+                          padding: const EdgeInsets.all(14),
+                          decoration: BoxDecoration(
+                            color: Colors.black45,
+                            borderRadius: BorderRadius.circular(14),
+                            border: Border.all(color: Colors.white12),
+                          ),
+                          child: Column(
+                            children: [
+                              Row(
+                                mainAxisAlignment: MainAxisAlignment.spaceAround,
+                                children: [
+                                  _poseMetric("YAW", yaw != null ? "${yaw.toStringAsFixed(1)}°" : "--", AppConfig.accentColor),
+                                  _poseMetric("PITCH", ready ? "${_botPitchDeg.toStringAsFixed(1)}°" : "--", Colors.cyanAccent),
+                                  _poseMetric("ROLL", ready ? "${_botRollDeg.toStringAsFixed(1)}°" : "--", Colors.greenAccent),
+                                ],
+                              ),
+                              const Divider(height: 20, color: Colors.white12),
+                              Row(
+                                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                                children: [
+                                  Text(
+                                    _isConnected ? (ready ? "IMU: READY (${_botUseGameRv ? "GRV" : "RV"})" : "IMU: NOT READY") : "BOT DISCONNECTED",
+                                    style: TextStyle(color: ready ? Colors.greenAccent : Colors.orangeAccent, fontSize: 12, fontWeight: FontWeight.bold),
+                                  ),
+                                  Text("ACC: $accLabel", style: const TextStyle(color: Colors.white70, fontSize: 12)),
+                                ],
+                              ),
+                            ],
+                          ),
+                        ),
+                        const SizedBox(height: 14),
+                        Row(
+                          children: [
+                            Expanded(
+                              child: ElevatedButton.icon(
+                                style: ElevatedButton.styleFrom(
+                                  backgroundColor: Colors.cyanAccent,
+                                  foregroundColor: Colors.black87,
+                                  padding: const EdgeInsets.symmetric(vertical: 12),
+                                ),
+                                onPressed: _isConnected
+                                    ? () {
+                                        _sendBnoCommand(0x02); // Tare ALL (X|Y|Z)
+                                        setState(() {
+                                          _headingOffsetDeg = 0.0;
+                                          _resetPidState();
+                                        });
+                                      }
+                                    : null,
+                                icon: const Icon(Icons.layers_clear, size: 18),
+                                label: const Text("CAPTURE POSE (X|Y|Z)", style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12)),
+                              ),
+                            ),
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: OutlinedButton.icon(
+                                style: OutlinedButton.styleFrom(
+                                  foregroundColor: Colors.greenAccent,
+                                  side: const BorderSide(color: Colors.greenAccent),
+                                  padding: const EdgeInsets.symmetric(vertical: 12),
+                                ),
+                                onPressed: _isConnected ? () => _sendBnoCommand(0x04) : null, // Persist Tare
+                                icon: const Icon(Icons.save, size: 18),
+                                label: const Text("SAVE TO FLASH", style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12)),
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 10),
+                        Row(
+                          children: [
+                            Expanded(
+                              child: OutlinedButton.icon(
+                                style: OutlinedButton.styleFrom(
+                                  foregroundColor: Colors.white70,
+                                  side: const BorderSide(color: Colors.white24),
+                                  padding: const EdgeInsets.symmetric(vertical: 10),
+                                ),
+                                onPressed: _isConnected ? () => _sendBnoCommand(0x03) : null, // Toggle RV/GRV
+                                icon: const Icon(Icons.swap_horiz, size: 18),
+                                label: Text(_botUseGameRv ? "SWITCH TO RV" : "SWITCH TO GRV", style: const TextStyle(fontSize: 12, fontWeight: FontWeight.bold)),
+                              ),
+                            ),
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: OutlinedButton.icon(
+                                style: OutlinedButton.styleFrom(
+                                  foregroundColor: Colors.redAccent,
+                                  side: const BorderSide(color: Colors.redAccent),
+                                  padding: const EdgeInsets.symmetric(vertical: 10),
+                                ),
+                                onPressed: _isConnected
+                                    ? () {
+                                        _sendBnoCommand(0x05); // Clear Tare
+                                        setState(() {
+                                          _headingOffsetDeg = 0.0;
+                                          _resetPidState();
+                                        });
+                                      }
+                                    : null,
+                                icon: const Icon(Icons.restore, size: 18),
+                                label: const Text("CLEAR POSE", style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold)),
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 10),
+                        SizedBox(
+                          width: double.infinity,
+                          child: OutlinedButton.icon(
+                            style: OutlinedButton.styleFrom(
+                              foregroundColor: AppConfig.accentColor,
+                              side: BorderSide(color: AppConfig.accentColor),
+                              padding: const EdgeInsets.symmetric(vertical: 10),
+                            ),
+                            onPressed: _isConnected ? _syncHeadingToPhone : null,
+                            icon: const Icon(Icons.my_location, size: 18),
+                            label: const Text("ALIGN YAW TO PHONE COMPASS", style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold)),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                );
+              },
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _poseMetric(String label, String value, Color color) {
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Text(label, style: const TextStyle(color: Colors.white54, fontSize: 11, fontWeight: FontWeight.bold, letterSpacing: 1.1)),
+        const SizedBox(height: 4),
+        Text(value, style: TextStyle(color: color, fontSize: 20, fontWeight: FontWeight.bold)),
+      ],
+    );
+  }
+
+  void _openScannerModal() async {
+    if (await FlutterBluePlus.adapterState.first != BluetoothAdapterState.on) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text("Turn on Bluetooth!")));
+      return;
+    }
+
+    FlutterBluePlus.startScan(timeout: const Duration(seconds: 15));
+
+    if (!mounted) return;
+    showModalBottomSheet(
+      context: context,
+      backgroundColor: Colors.grey[900],
+      shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(20))),
+      builder: (context) {
+        return SafeArea(
+          child: Column(
+            children: [
+              const Padding(
+                padding: EdgeInsets.all(16.0),
+                child: Text("SELECT ROBOT", style: TextStyle(color: Colors.white, fontSize: 18, fontWeight: FontWeight.bold, letterSpacing: 2)),
+              ),
+              Expanded(
+                child: StreamBuilder<List<ScanResult>>(
+                  stream: FlutterBluePlus.onScanResults,
+                  initialData: const [],
+                  builder: (context, snapshot) {
+                    final results = snapshot.data ?? [];
+                    final namedResults = results.where((r) => r.device.platformName.isNotEmpty || r.device.advName.isNotEmpty).toList();
+
+                    if (namedResults.isEmpty) return const Center(child: Text("Scanning...", style: TextStyle(color: Colors.white54, fontSize: 16)));
+
+                    return ListView.builder(
+                      itemCount: namedResults.length,
+                      itemBuilder: (context, index) {
+                        final r = namedResults[index];
+                        final name = r.device.platformName.isNotEmpty ? r.device.platformName : r.device.advName;
+                        
+                        return ListTile(
+                          leading: const Icon(Icons.bluetooth, color: Colors.blueAccent),
+                          title: Text(name, style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold)),
+                          subtitle: Text(r.device.remoteId.str, style: const TextStyle(color: Colors.white54)),
+                          trailing: ElevatedButton(
+                            style: ElevatedButton.styleFrom(backgroundColor: Colors.deepPurpleAccent),
+                            onPressed: () {
+                              FlutterBluePlus.stopScan();
+                              Navigator.pop(context);
+                              _connectedDeviceName = name;
+                              connectToDevice(r.device);
+                            },
+                            child: const Text("CONNECT", style: TextStyle(color: Colors.white)),
+                          ),
+                        );
+                      },
+                    );
+                  },
+                ),
+              ),
+            ],
+          ),
+        );
+      },
+    ).whenComplete(() => FlutterBluePlus.stopScan());
+  }
+
+  void connectToDevice(BluetoothDevice device) async {
+    _connectedDevice = device; 
+    await device.connect();
+    setState(() => _isConnected = true);
+
+    try { await device.requestMtu(512); } catch (e) { debugPrint("MTU failed: $e"); }
+
+    List<BluetoothService> services = await device.discoverServices();
+    for (BluetoothService service in services) {
+      if (service.uuid.toString().toLowerCase() == serviceUuid.toLowerCase()) {
+        for (BluetoothCharacteristic c in service.characteristics) {
+          final cid = c.uuid.toString().toLowerCase();
+          if (cid == charUuid.toLowerCase()) {
+            _writeCharacteristic = c;
+            _calculateAndSend();
+          } else if (cid == telemetryCharUuid.toLowerCase()) {
+            _telemetryCharacteristic = c;
+            try {
+              await _telemetrySub?.cancel();
+              _telemetrySub = c.lastValueStream.listen(_handleTelemetryPacket);
+              await c.setNotifyValue(true);
+              // Immediate read + periodic fallback in case notify is blocked
+              final initial = await c.read();
+              _handleTelemetryPacket(initial);
+              _telemetryPollTimer?.cancel();
+              _telemetryPollTimer = Timer.periodic(const Duration(milliseconds: 120), (_) async {
+                if (!_isConnected || _telemetryCharacteristic == null) return;
+                if (_lastBotTelemetryTime != null &&
+                    DateTime.now().difference(_lastBotTelemetryTime!).inMilliseconds < 400) {
+                  return; // Notify is flowing smoothly
+                }
+                try {
+                  final val = await _telemetryCharacteristic!.read();
+                  _handleTelemetryPacket(val);
+                } catch (_) {}
+              });
+            } catch (e) {
+              debugPrint("Telemetry notify failed: $e");
+            }
+          }
+        }
+      }
+    }
+
+    device.connectionState.listen((BluetoothConnectionState state) {
+      if (state == BluetoothConnectionState.disconnected) {
+        _telemetryPollTimer?.cancel();
+        _telemetryPollTimer = null;
+        _telemetrySub?.cancel();
+        _telemetrySub = null;
+        if (!mounted) return;
+        setState(() {
+          _isConnected = false;
+          _writeCharacteristic = null;
+          _telemetryCharacteristic = null;
+          _connectedDeviceName = "";
+          _connectedDevice = null;
+          _autoDriveGo = false;
+          _botBnoReady = false;
+          _botHasSample = false;
+          _rawBotHeadingDeg = null;
+        });
+      }
+    });
+  }
+
+  void _handleTelemetryPacket(List<int> data) {
+    if ((data.length != 12 && data.length != 8) || data[0] != 0xAB || data[1] != 0xCD) return;
+    final int payloadLen = data.length - 1;
+    int xor = 0;
+    for (int i = 0; i < payloadLen; i++) {
+      xor ^= data[i];
+    }
+    if ((xor & 0xFF) != data[payloadLen]) return;
+
+    int decodeSigned16(int hi, int lo) {
+      int v = (hi << 8) | lo;
+      return v >= 0x8000 ? v - 0x10000 : v;
+    }
+
+    final int rawDeciYaw = decodeSigned16(data[2], data[3]);
+    double pitchDeg = _botPitchDeg;
+    double rollDeg = _botRollDeg;
+    int statusFlags;
+    int acc;
+
+    if (data.length == 12) {
+      pitchDeg = decodeSigned16(data[4], data[5]) / 10.0;
+      rollDeg = decodeSigned16(data[6], data[7]) / 10.0;
+      statusFlags = data[8];
+      acc = data[9];
+    } else {
+      statusFlags = data[4];
+      acc = data[5];
+    }
+
+    final double newRawDeg = _normalizeDeg360(rawDeciYaw / 10.0);
+    final bool hasSample = (statusFlags & 0x02) != 0;
+    final DateTime now = DateTime.now();
+
+    if (hasSample) {
+      final double worldHeading = _normalizeDeg360(
+        (RobotConfig.invertHeading ? -newRawDeg : newRawDeg) + _headingOffsetDeg,
+      );
+      if (_lastBotHeadingForRate != null && _lastBotTelemetryTime != null) {
+        final double dt = now.difference(_lastBotTelemetryTime!).inMicroseconds / 1e6;
+        if (dt > 0.005 && dt < 0.5) {
+          final double dDeg = _normalizeDeg180(worldHeading - _lastBotHeadingForRate!);
+          final double instRate = dDeg / dt;
+          // Low-pass filter angular velocity for smooth D-term damping
+          _filteredYawRate = 0.65 * _filteredYawRate + 0.35 * instRate;
+        }
+      }
+      _lastBotHeadingForRate = worldHeading;
+      _lastBotTelemetryTime = now;
+    }
+
+    if (!mounted) return;
+    setState(() {
+      _rawBotHeadingDeg = newRawDeg;
+      _botPitchDeg = pitchDeg;
+      _botRollDeg = rollDeg;
+      _botBnoReady = (statusFlags & 0x01) != 0;
+      _botHasSample = hasSample;
+      _botUseGameRv = (statusFlags & 0x04) != 0;
+      _botAcc = acc;
+    });
+    _telemetryTick.value++;
+  }
+
+  void _sendBnoCommand(int action) {
+    if (_writeCharacteristic == null) return;
+    final List<int> pkt = [0xAA, 0x55, 0x02, action & 0xFF, 0, 0, 0, 0, 0, 0];
+    int xor = 0;
+    for (int i = 0; i < 9; i++) {
+      xor ^= pkt[i];
+    }
+    pkt[9] = xor & 0xFF;
+    _writeCharacteristic!.write(pkt, withoutResponse: true);
+  }
+
+  void _syncHeadingToPhone() {
+    if (_phoneHeadingDeg != null && _botHasSample && _rawBotHeadingDeg != null) {
+      final double raw = RobotConfig.invertHeading ? _normalizeDeg360(-_rawBotHeadingDeg!) : _rawBotHeadingDeg!;
+      setState(() {
+        _headingOffsetDeg = _normalizeDeg180(_phoneHeadingDeg! - raw);
+        _resetPidState();
+      });
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text("Bot heading synced to phone!"), duration: Duration(seconds: 1)),
+      );
+    } else {
+      // Fallback: tare the BNO085 Z-axis on the bot
+      _sendBnoCommand(0x01);
+      setState(() {
+        _headingOffsetDeg = 0.0;
+        _resetPidState();
+        if (_phoneHeadingDeg == null) {
+          _manualTargetHeadingDeg = 0.0;
+        }
+      });
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text("Bot yaw tared to zero!"), duration: Duration(seconds: 1)),
+      );
+    }
+  }
+
+  void disconnectDevice() async { await _connectedDevice?.disconnect(); }
+
+  double _applyDualRate(double input, double slowLimit, double fastLimit) {
+    double absVal = input.abs();
+    double sign = input.sign;
+    if (absVal < 0.10) return 0.0;
+
+    double actualSlow = math.max(slowLimit, RobotConfig.minDrivePower);
+    double actualFast = math.max(fastLimit, actualSlow);
+
+    if (absVal >= 0.80) return sign * actualFast;
+    return sign * actualSlow;
+  }
+
+  void _calculateAndSend() {
+    if (_writeCharacteristic == null) return;
+
+    if (_headingMode) {
+      final int currentWeaponPwm = weaponActive ? RobotConfig.weaponActive.toInt() : RobotConfig.weaponIdle.toInt();
+      final int wL = (currentWeaponPwm >> 8) & 0xFF;
+      final int wR = currentWeaponPwm & 0xFF;
+
+      double vL = 0.0;
+      double vR = 0.0;
+
+      final double? botWorldDeg = _botWorldHeadingDeg;
+      if (_botBnoReady && botWorldDeg != null) {
+        final DateTime now = DateTime.now();
+        double dt = 0.02;
+        if (_lastPidUpdateTime != null) {
+          dt = now.difference(_lastPidUpdateTime!).inMicroseconds / 1e6;
+          dt = dt.clamp(0.005, 0.2);
+        }
+        _lastPidUpdateTime = now;
+
+        double baseForward = 0.0;
+        if (_knobThrottle > 0.05) {
+          baseForward = _knobThrottle;
+        } else if (joyThrottle > 0.10) {
+          baseForward = _applyDualRate(joyThrottle, RobotConfig.throttleSlow, RobotConfig.throttleFast);
+        } else if (_autoDriveGo) {
+          baseForward = RobotConfig.headingAutoSpeed;
+        }
+
+        final bool allowTurnInPlace = RobotConfig.headingTurnInPlace || _autoDriveGo;
+        if (baseForward < 0.02 && !allowTurnInPlace) {
+          _resetPidState();
+        } else {
+          final double errorDeg = _normalizeDeg180(_effectiveWorldTargetHeading - botWorldDeg);
+          final double absErr = errorDeg.abs();
+
+          // Forward speed scales down when off-target so the bot turns toward the heading first
+          double forwardScale = 1.0;
+          if (absErr > 60.0) {
+            forwardScale = 0.0;
+          } else if (absErr > 15.0) {
+            forwardScale = 1.0 - (absErr - 15.0) / 45.0;
+          }
+          final double forward = baseForward * forwardScale;
+
+          double turn = 0.0;
+          if (absErr < RobotConfig.headingDeadband) {
+            // Inside deadband: settle completely and decay integral
+            _pidIntegral *= 0.8;
+          } else {
+            // Reset integral on zero-crossing to prevent overshoot
+            if ((errorDeg > 0 && _lastHeadingError < 0) || (errorDeg < 0 && _lastHeadingError > 0)) {
+              _pidIntegral = 0.0;
+            }
+            _pidIntegral = (_pidIntegral + errorDeg * dt).clamp(-45.0, 45.0);
+
+            // PID + Damper (D-term acts on filtered bot angular velocity, not target steps)
+            final double pTerm = RobotConfig.headingKp * errorDeg;
+            final double iTerm = RobotConfig.headingKi * _pidIntegral;
+            final double dTerm = -RobotConfig.headingKd * _filteredYawRate;
+
+            turn = (pTerm + iTerm + dTerm).clamp(-RobotConfig.headingMaxTurn, RobotConfig.headingMaxTurn);
+          }
+          _lastHeadingError = errorDeg;
+
+          vL = (forward * RobotConfig.throttleTrimLeft + turn * RobotConfig.turnTrimLeft).clamp(-1.0, 1.0);
+          vR = (forward * RobotConfig.throttleTrimRight - turn * RobotConfig.turnTrimRight).clamp(-1.0, 1.0);
+        }
+      } else {
+        _resetPidState();
+      }
+
+      if (RobotConfig.invertLeft) vL = -vL;
+      if (RobotConfig.invertRight) vR = -vR;
+
+      final int dirL = vL >= 0 ? 0 : 1;
+      final int speedL = (vL.abs() * 255).round().clamp(0, 255);
+      final int dirR = vR >= 0 ? 0 : 1;
+      final int speedR = (vR.abs() * 255).round().clamp(0, 255);
+
+      final List<int> payload = RobotConfig.swapMotors
+          ? [dirR, speedR, dirL, speedL, wL, wR]
+          : [dirL, speedL, dirR, speedR, wL, wR];
+      _writeCharacteristic!.write(payload, withoutResponse: true);
+      return;
+    }
+
+    double xJ = _applyDualRate(joyThrottle, RobotConfig.throttleSlow, RobotConfig.throttleFast); 
+    double yJ = _applyDualRate(joySteer, RobotConfig.steerSlow, RobotConfig.steerFast); 
+    
+    double xC = xJ * math.sqrt(1 - 0.5 * math.pow(yJ, 2));
+    double yC = yJ * math.sqrt(1 - 0.5 * math.pow(xJ, 2));
+
+    double v = 0, w = 0; 
+    double epsilon = 0.001; 
+
+    if (xC.abs() <= epsilon && yC.abs() <= epsilon) {
+      v = 0; w = 0;
+    } else if (xC.abs() <= epsilon && yC.abs() > epsilon) {
+      v = 0; w = yC; 
+    } else {
+      double p = math.sqrt(xC * xC + yC * yC);
+      double theta = math.atan2(yC, xC);
+      double sMin = 0.15, sMax = 0.85;
+      double alpha = RobotConfig.turnSensitivity; 
+      
+      double sTheta = (sMax - sMin) * ((math.cos(2 * theta) + 1) / 2) + sMin;
+      w = alpha * math.pow(p, 2) * (1 - sTheta) * math.sin(2 * theta);
+      v = alpha * sTheta * xC;
+    }
+
+    double driveL = v * RobotConfig.throttleTrimLeft;
+    double driveR = v * RobotConfig.throttleTrimRight;
+    double turnL = -w * RobotConfig.turnTrimLeft;
+    double turnR = w * RobotConfig.turnTrimRight;
+    if (RobotConfig.invertTurnLeft) turnL = -turnL;
+    if (RobotConfig.invertTurnRight) turnR = -turnR;
+
+    double vL = (driveL + turnL).clamp(-1.0, 1.0);
+    double vR = (driveR + turnR).clamp(-1.0, 1.0);
+
+    bool hasUserDriveInput = (vL.abs() > 0.01 || vR.abs() > 0.01);
+
+    if (RobotConfig.activeBraking) {
+      if (hasUserDriveInput) {
+        // User is currently actively driving - cancel any braking pulse and record last movement
+        _brakeStartTime = null;
+        _lastVl = vL;
+        _lastVr = vR;
+      } else {
+        // User released the joysticks (drive demand is 0)
+        final now = DateTime.now();
+        if (_lastVl.abs() > 0.05 || _lastVr.abs() > 0.05) {
+          // Trigger new brake pulse opposite to the last movement direction
+          _brakeStartTime = now;
+          _brakeDirL = -_lastVl.sign;
+          _brakeDirR = -_lastVr.sign;
+          _activeBrakePowerL = RobotConfig.brakeScaleWithSpeed
+              ? (RobotConfig.brakePower * _lastVl.abs()).clamp(0.1, 1.0)
+              : RobotConfig.brakePower;
+          _activeBrakePowerR = RobotConfig.brakeScaleWithSpeed
+              ? (RobotConfig.brakePower * _lastVr.abs()).clamp(0.1, 1.0)
+              : RobotConfig.brakePower;
+          // Clear last velocities so we only trigger this pulse once
+          _lastVl = 0.0;
+          _lastVr = 0.0;
+        }
+
+        // Apply active brake pulse if within duration window
+        if (_brakeStartTime != null) {
+          final elapsed = now.difference(_brakeStartTime!).inMilliseconds;
+          if (elapsed < RobotConfig.brakeDurationMs) {
+            vL = (_brakeDirL * _activeBrakePowerL).clamp(-1.0, 1.0);
+            vR = (_brakeDirR * _activeBrakePowerR).clamp(-1.0, 1.0);
+          } else {
+            _brakeStartTime = null; // Braking pulse complete
+          }
+        }
+      }
+    } else {
+      _brakeStartTime = null;
+      _lastVl = 0.0;
+      _lastVr = 0.0;
+    }
+
+    if (RobotConfig.invertLeft) vL = -vL;
+    if (RobotConfig.invertRight) vR = -vR;
+
+    int dirL = vL >= 0 ? 0 : 1;
+    int speedL = (vL.abs() * 255).toInt();
+    
+    int dirR = vR >= 0 ? 0 : 1;
+    int speedR = (vR.abs() * 255).toInt();
+    
+    int currentWeaponPwm = weaponActive ? RobotConfig.weaponActive.toInt() : RobotConfig.weaponIdle.toInt();
+    int wL = (currentWeaponPwm >> 8) & 0xFF; 
+    int wR = currentWeaponPwm & 0xFF;        
+
+    List<int> payload = RobotConfig.swapMotors
+        ? [dirR, speedR, dirL, speedL, wL, wR]
+        : [dirL, speedL, dirR, speedR, wL, wR];
+    _writeCharacteristic!.write(payload, withoutResponse: true);
+  }
+
+  Widget _buildDraggable({
+    required String id,
+    required Widget child, 
+    required Offset pos, 
+    required double widgetWidth,
+    required double widgetHeight,
+    required BoxConstraints constraints,
+    required Function(Offset) onDrag
+  }) {
+    final double scale = controlScale[id]!;
+    final int turns = controlTurns[id]!;
+    final bool sideways = turns.isOdd;
+    final double w = (sideways ? widgetHeight : widgetWidth) * scale;
+    final double h = (sideways ? widgetWidth : widgetHeight) * scale;
+
+    double safeX = pos.dx.clamp(0.0, math.max(0.0, constraints.maxWidth - w));
+    double safeY = pos.dy.clamp(0.0, math.max(0.0, constraints.maxHeight - h));
+
+    void setScale(double s) => setState(() => controlScale[id] = s.clamp(_minScale, _maxScale));
+
+    return Positioned(
+      left: safeX,
+      top: safeY,
+      child: GestureDetector(
+        onDoubleTap: isEditingLayout ? () => setState(() => controlTurns[id] = (turns + 1) % 4) : null,
+        // Scale gesture covers both one-finger drag and two-finger pinch-to-resize
+        onScaleStart: isEditingLayout ? (_) => _pinchBaseScale = scale : null,
+        onScaleUpdate: isEditingLayout ? (details) {
+          if (details.pointerCount > 1) {
+            setScale(_pinchBaseScale * details.scale);
+          } else {
+            double newX = (safeX + details.focalPointDelta.dx).clamp(0.0, math.max(0.0, constraints.maxWidth - w));
+            double newY = (safeY + details.focalPointDelta.dy).clamp(0.0, math.max(0.0, constraints.maxHeight - h));
+            setState(() => onDrag(Offset(newX, newY)));
+          }
+        } : null,
+        child: Container(
+          width: w, height: h,
+          decoration: isEditingLayout ? BoxDecoration(
+            border: Border.all(color: AppConfig.accentColor, width: 2, style: BorderStyle.solid),
+            color: AppConfig.accentColor.withValues(alpha: 0.1),
+          ) : null,
+          child: Stack(
+            clipBehavior: Clip.none,
+            children: [
+              Positioned.fill(
+                child: IgnorePointer(
+                  ignoring: isEditingLayout,
+                  child: FittedBox(
+                    fit: BoxFit.contain,
+                    child: RotatedBox(quarterTurns: turns, child: child),
+                  ),
+                ),
+              ),
+              if (isEditingLayout)
+                Positioned(
+                  top: 2, right: 2,
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      _sizeButton(Icons.remove, () => setScale(scale - 0.1)),
+                      const SizedBox(width: 4),
+                      _sizeButton(Icons.add, () => setScale(scale + 0.1)),
+                    ],
+                  ),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  double _pinchBaseScale = 1.0;
+
+  Widget _sizeButton(IconData icon, VoidCallback onTap) {
+    return GestureDetector(
+      onTap: onTap,
+      child: Container(
+        width: 28, height: 28,
+        decoration: BoxDecoration(color: AppConfig.accentColor, shape: BoxShape.circle),
+        child: Icon(icon, size: 18, color: Colors.black87),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      // --- DYNAMIC BACKGROUND IMPLEMENTATION ---
+      body: Container(
+        decoration: AppConfig.backgroundImagePath != null
+            ? BoxDecoration(
+                image: DecorationImage(
+                  image: FileImage(File(AppConfig.backgroundImagePath!)),
+                  fit: BoxFit.cover,
+                ),
+              )
+            : BoxDecoration(color: AppConfig.backgroundColor),
+        child: SafeArea(
+          child: Stack(
+            children: [
+              // Floating Center Console
+              Align(
+                alignment: Alignment.topCenter,
+                child: Container(
+                  margin: const EdgeInsets.only(top: 8),
+                  padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+                  decoration: BoxDecoration(
+                    color: Colors.black87,
+                    borderRadius: BorderRadius.circular(30),
+                    border: Border.all(color: AppConfig.accentColor.withValues(alpha: 0.5), width: 1.5)
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      IconButton(
+                        icon: const Icon(Icons.settings, color: Colors.white, size: 26),
+                        onPressed: _showSettingsMenu,
+                      ),
+                      IconButton(
+                        icon: Icon(isEditingLayout ? Icons.check : Icons.dashboard_customize, color: isEditingLayout ? AppConfig.accentColor : Colors.white, size: 26),
+                        onPressed: () {
+                          setState(() => isEditingLayout = !isEditingLayout);
+                          if (!isEditingLayout) {
+                            _saveCustomLayout();
+                            if (mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text("Layout saved!"), duration: Duration(seconds: 1)));
+                          }
+                        },
+                      ),
+                      IconButton(
+                        tooltip: "Heading Mode",
+                        icon: Icon(Icons.explore, color: _headingMode ? AppConfig.accentColor : Colors.white70, size: 26),
+                        onPressed: () {
+                          setState(() {
+                            _headingMode = !_headingMode;
+                            if (!_headingMode) {
+                              _autoDriveGo = false;
+                            } else if (_phoneHeadingDeg != null) {
+                              _manualTargetHeadingDeg = _phoneHeadingDeg!;
+                            }
+                          });
+                          _calculateAndSend();
+                        },
+                      ),
+                      IconButton(
+                        tooltip: "Sensor Pose Calibration",
+                        icon: const Icon(Icons.tune, color: Colors.cyanAccent, size: 24),
+                        onPressed: _showCalibrationDialog,
+                      ),
+                      const SizedBox(width: 15),
+                      Text(
+                        _isConnected ? _connectedDeviceName : 'NO ROBOT', 
+                        style: TextStyle(color: _isConnected ? Colors.greenAccent : Colors.redAccent, fontWeight: FontWeight.bold)
+                      ),
+                      const SizedBox(width: 15),
+                      if (_isConnected)
+                        IconButton(icon: const Icon(Icons.power_settings_new, color: Colors.redAccent, size: 26), onPressed: disconnectDevice)
+                      else 
+                        IconButton(icon: Icon(Icons.bluetooth_searching, color: AppConfig.accentColor, size: 26), onPressed: _openScannerModal),
+                    ],
+                  ),
+                ),
+              ),
+
+              LayoutBuilder(
+                builder: (context, constraints) {
+                  return Stack(
+                    children: [
+                      if (isEditingLayout)
+                         Center(child: Text("DRAG TO MOVE • +/− OR PINCH TO RESIZE • DOUBLE-TAP TO ROTATE", textAlign: TextAlign.center, style: TextStyle(color: Colors.white.withValues(alpha: 0.5), fontSize: 18, fontWeight: FontWeight.bold, letterSpacing: 3))),
+                      
+                      // Left Throttle (hidden in Single-Knob Heading Mode unless editing layout)
+                      if (!_headingMode || isEditingLayout)
+                        _buildDraggable(
+                          id: "throttle", pos: throttlePos, widgetWidth: 100, widgetHeight: 290, constraints: constraints, onDrag: (newPos) => throttlePos = newPos,
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Text("THROTTLE", style: TextStyle(color: Colors.white.withValues(alpha: 0.7), fontWeight: FontWeight.bold)),
+                              const SizedBox(height: 15),
+                              RectJoystick(isVertical: true, onChanged: (val) { joyThrottle = val; _calculateAndSend(); }),
+                            ],
+                          ),
+                        ),
+
+                      // Right Weapon (Flip Button)
+                      _buildDraggable(
+                        id: "weapon", pos: weaponPos, widgetWidth: 120, widgetHeight: 120, constraints: constraints, onDrag: (newPos) => weaponPos = newPos,
+                        child: Listener(
+                          onPointerDown: (_) { setState(() => weaponActive = true); _calculateAndSend(); },
+                          onPointerUp: (_) { setState(() => weaponActive = false); _calculateAndSend(); },
+                          onPointerCancel: (_) { setState(() => weaponActive = false); _calculateAndSend(); },
+                          child: Container(
+                            width: 120, height: 120,
+                            decoration: BoxDecoration(
+                              color: weaponActive ? Colors.redAccent : Colors.black.withValues(alpha: 0.7), 
+                              shape: BoxShape.circle,
+                              border: Border.all(color: weaponActive ? Colors.white : Colors.white24, width: 3),
+                              boxShadow: weaponActive ? [const BoxShadow(color: Colors.redAccent, blurRadius: 25)] : [],
+                            ),
+                            child: const Center(child: Text("FLIP", style: TextStyle(fontWeight: FontWeight.bold, fontSize: 20, color: Colors.white))),
+                          ),
+                        ),
+                      ),
+
+                      // Right Steering (hidden in Heading Mode unless editing layout)
+                      if (!_headingMode || isEditingLayout)
+                        _buildDraggable(
+                          id: "steer", pos: steerPos, widgetWidth: 250, widgetHeight: 140, constraints: constraints, onDrag: (newPos) => steerPos = newPos,
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Text("STEERING", style: TextStyle(color: Colors.white.withValues(alpha: 0.7), fontWeight: FontWeight.bold)),
+                              const SizedBox(height: 15),
+                              RectJoystick(isVertical: false, onChanged: (val) { joySteer = val; _calculateAndSend(); }),
+                            ],
+                          ),
+                        ),
+
+                      // Heading & Compass HUD
+                      if (_headingMode && !isEditingLayout)
+                        Align(
+                          alignment: Alignment.center,
+                          child: Padding(
+                            padding: const EdgeInsets.only(top: 64),
+                            child: _buildHeadingHud(),
+                          ),
+                        ),
+                    ],
+                  );
+                }
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildHeadingHud() {
+    final double targetDeg = _effectiveWorldTargetHeading;
+    final double? botDeg = _botWorldHeadingDeg;
+    const double knobSize = 224.0;
+    const double maxPuckRadius = knobSize / 2 - 28;
+
+    void updateKnobFromOffset(Offset localPos) {
+      final double dx = localPos.dx - knobSize / 2;
+      final double dy = localPos.dy - knobSize / 2;
+      final double dist = math.sqrt(dx * dx + dy * dy);
+      final double clampedDist = math.min(dist, maxPuckRadius);
+      final double throttle = (clampedDist / maxPuckRadius).clamp(0.0, 1.0);
+      final Offset clampedOffset = dist > 0.001
+          ? Offset(dx / dist * clampedDist, dy / dist * clampedDist)
+          : Offset.zero;
+
+      double? newDeg;
+      if (dist > 10.0) {
+        final double angleRad = math.atan2(dx, -dy);
+        newDeg = _normalizeDeg360(angleRad * 180.0 / math.pi);
+      }
+
+      setState(() {
+        _knobPuckOffset = clampedOffset;
+        _knobThrottle = throttle < 0.12 ? 0.0 : throttle;
+        if (newDeg != null) {
+          _followPhoneHeading = false;
+          _manualTargetHeadingDeg = newDeg;
+        }
+      });
+      _calculateAndSend();
+    }
+
+    void resetKnob() {
+      setState(() {
+        _knobPuckOffset = Offset.zero;
+        _knobThrottle = 0.0;
+      });
+      _calculateAndSend();
+    }
+
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        GestureDetector(
+          onPanStart: (d) => updateKnobFromOffset(d.localPosition),
+          onPanUpdate: (d) => updateKnobFromOffset(d.localPosition),
+          onPanEnd: (_) => resetKnob(),
+          onPanCancel: resetKnob,
+          child: SizedBox(
+            width: knobSize,
+            height: knobSize,
+            child: CustomPaint(
+              painter: _VirtualKnobPainter(
+                targetDeg: targetDeg,
+                phoneDeg: _phoneHeadingDeg,
+                botDeg: botDeg,
+                puckOffset: _knobPuckOffset,
+                throttle: _knobThrottle,
+                accentColor: AppConfig.accentColor,
+              ),
+              child: Center(
+                child: IgnorePointer(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        "${targetDeg.round()}°",
+                        style: TextStyle(
+                          color: AppConfig.accentColor,
+                          fontSize: 24,
+                          fontWeight: FontWeight.bold,
+                        ),
+                      ),
+                      Text(
+                        "${(_knobThrottle * 100).round()}% THR",
+                        style: const TextStyle(
+                          color: Colors.white70,
+                          fontSize: 11,
+                          fontWeight: FontWeight.bold,
+                          letterSpacing: 1.0,
+                        ),
+                      ),
+                      Text(
+                        botDeg != null
+                            ? "BOT ${botDeg.round()}°"
+                            : (_isConnected && _telemetryCharacteristic == null
+                                ? "NO TELEM (TOGGLE BT)"
+                                : (_botBnoReady ? "IMU WAIT" : "NO IMU")),
+                        style: TextStyle(
+                          color: botDeg != null ? Colors.greenAccent : Colors.orangeAccent,
+                          fontSize: 10,
+                          fontWeight: FontWeight.bold,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+        const SizedBox(height: 10),
+        Container(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+          decoration: BoxDecoration(
+            color: Colors.black.withValues(alpha: 0.8),
+            borderRadius: BorderRadius.circular(24),
+            border: Border.all(color: Colors.white24),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              TextButton.icon(
+                style: TextButton.styleFrom(
+                  foregroundColor: _followPhoneHeading ? AppConfig.accentColor : Colors.white60,
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                ),
+                onPressed: () {
+                  setState(() {
+                    if (_followPhoneHeading) {
+                      _manualTargetHeadingDeg = targetDeg;
+                      _followPhoneHeading = false;
+                    } else {
+                      _followPhoneHeading = true;
+                    }
+                  });
+                  _calculateAndSend();
+                },
+                icon: Icon(_followPhoneHeading ? Icons.explore : Icons.control_camera, size: 16),
+                label: Text(_followPhoneHeading ? "PHONE" : "KNOB", style: const TextStyle(fontSize: 12, fontWeight: FontWeight.bold)),
+              ),
+              TextButton.icon(
+                style: TextButton.styleFrom(
+                  foregroundColor: Colors.cyanAccent,
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                ),
+                onPressed: _syncHeadingToPhone,
+                icon: const Icon(Icons.my_location, size: 16),
+                label: const Text("SYNC", style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold)),
+              ),
+              const SizedBox(width: 4),
+              ElevatedButton.icon(
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: _autoDriveGo ? Colors.redAccent : AppConfig.accentColor,
+                  foregroundColor: _autoDriveGo ? Colors.white : Colors.black87,
+                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
+                ),
+                onPressed: _isConnected
+                    ? () {
+                        setState(() => _autoDriveGo = !_autoDriveGo);
+                        _calculateAndSend();
+                      }
+                    : null,
+                icon: Icon(_autoDriveGo ? Icons.stop : Icons.play_arrow, size: 18),
+                label: Text(_autoDriveGo ? "STOP" : "GO", style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13)),
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class _VirtualKnobPainter extends CustomPainter {
+  final double targetDeg;
+  final double? phoneDeg;
+  final double? botDeg;
+  final Offset puckOffset;
+  final double throttle;
+  final Color accentColor;
+
+  _VirtualKnobPainter({
+    required this.targetDeg,
+    required this.phoneDeg,
+    required this.botDeg,
+    required this.puckOffset,
+    required this.throttle,
+    required this.accentColor,
+  });
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final Offset center = Offset(size.width / 2, size.height / 2);
+    final double outerRadius = size.width / 2 - 8;
+    final double padRadius = outerRadius - 14;
+
+    // Outer compass ring
+    canvas.drawCircle(
+      center,
+      outerRadius,
+      Paint()
+        ..color = Colors.white12
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 3,
+    );
+
+    // Bezel ticks
+    final Paint tickPaint = Paint()..color = Colors.white24..strokeWidth = 1.5;
+    for (int deg = 0; deg < 360; deg += 15) {
+      final double rad = (deg - 90) * math.pi / 180.0;
+      final double inner = deg % 45 == 0 ? outerRadius - 8 : outerRadius - 4;
+      canvas.drawLine(
+        Offset(center.dx + inner * math.cos(rad), center.dy + inner * math.sin(rad)),
+        Offset(center.dx + outerRadius * math.cos(rad), center.dy + outerRadius * math.sin(rad)),
+        tickPaint,
+      );
+    }
+
+    // Inner joystick pad & throttle rings
+    canvas.drawCircle(center, padRadius, Paint()..color = const Color(0xFF18181E));
+    canvas.drawCircle(
+      center,
+      padRadius * 0.5,
+      Paint()
+        ..color = Colors.white10
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1,
+    );
+    canvas.drawCircle(
+      center,
+      padRadius,
+      Paint()
+        ..color = accentColor.withValues(alpha: 0.4)
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 2,
+    );
+
+    // Bot live heading dot on outer ring
+    if (botDeg != null) {
+      final double rad = (botDeg! - 90) * math.pi / 180.0;
+      final Offset botPt = Offset(center.dx + outerRadius * math.cos(rad), center.dy + outerRadius * math.sin(rad));
+      canvas.drawCircle(botPt, 6, Paint()..color = Colors.greenAccent);
+    }
+
+    // Phone compass indicator on outer ring
+    if (phoneDeg != null) {
+      final double rad = (phoneDeg! - 90) * math.pi / 180.0;
+      final Offset phonePt = Offset(center.dx + (outerRadius - 8) * math.cos(rad), center.dy + (outerRadius - 8) * math.sin(rad));
+      canvas.drawCircle(phonePt, 3.5, Paint()..color = Colors.cyanAccent.withValues(alpha: 0.75));
+    }
+
+    // Target heading direction line
+    final double tgtRad = (targetDeg - 90) * math.pi / 180.0;
+    final Offset tgtTip = Offset(center.dx + outerRadius * math.cos(tgtRad), center.dy + outerRadius * math.sin(tgtRad));
+    canvas.drawLine(
+      center,
+      tgtTip,
+      Paint()
+        ..color = accentColor.withValues(alpha: 0.28)
+        ..strokeWidth = 2.5,
+    );
+
+    // Movable 2D puck (center = 0% throttle, edge = 100% throttle)
+    final Offset puckCenter = center + puckOffset;
+    if (throttle > 0.05) {
+      canvas.drawLine(
+        center,
+        puckCenter,
+        Paint()
+          ..color = accentColor.withValues(alpha: 0.65)
+          ..strokeWidth = 4
+          ..strokeCap = StrokeCap.round,
+      );
+    }
+    canvas.drawCircle(puckCenter, 20, Paint()..color = accentColor.withValues(alpha: 0.25));
+    canvas.drawCircle(
+      puckCenter,
+      14,
+      Paint()..color = throttle > 0.05 ? accentColor : accentColor.withValues(alpha: 0.75),
+    );
+  }
+
+  @override
+  bool shouldRepaint(covariant _VirtualKnobPainter oldDelegate) {
+    return oldDelegate.targetDeg != targetDeg ||
+        oldDelegate.phoneDeg != phoneDeg ||
+        oldDelegate.botDeg != botDeg ||
+        oldDelegate.puckOffset != puckOffset ||
+        oldDelegate.throttle != throttle ||
+        oldDelegate.accentColor != accentColor;
+  }
+}
+
+class RectJoystick extends StatefulWidget {
+  final bool isVertical;
+  final ValueChanged<double> onChanged;
+  const RectJoystick({super.key, required this.isVertical, required this.onChanged});
+  @override
+  State<RectJoystick> createState() => _RectJoystickState();
+}
+
+class _RectJoystickState extends State<RectJoystick> {
+  double position = 0.0; 
+  void updatePosition(Offset localPosition, Size size) {
+    double normalized = 0.0;
+    if (widget.isVertical) {
+      double center = size.height / 2;
+      normalized = -(localPosition.dy - center) / center; 
+    } else {
+      double center = size.width / 2;
+      normalized = (localPosition.dx - center) / center;
+    }
+    normalized = normalized.clamp(-1.0, 1.0);
+    setState(() => position = normalized);
+    widget.onChanged(normalized);
+  }
+
+  void resetPosition() {
+    setState(() => position = 0.0);
+    widget.onChanged(0.0);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    double width = widget.isVertical ? 100 : 250;
+    double height = widget.isVertical ? 250 : 100;
+    
+    return GestureDetector(
+      onPanStart: (details) => updatePosition(details.localPosition, Size(width, height)),
+      onPanUpdate: (details) => updatePosition(details.localPosition, Size(width, height)),
+      onPanEnd: (_) => resetPosition(),
+      child: Container(
+        width: width, height: height,
+        decoration: BoxDecoration(
+          color: Colors.black.withValues(alpha: 0.6),
+          borderRadius: BorderRadius.circular(15), 
+          border: Border.all(color: Colors.white24, width: 2)
+        ),
+        child: Stack(
+          alignment: Alignment.center,
+          children: [
+            Container(width: widget.isVertical ? 2 : width * 0.8, height: widget.isVertical ? height * 0.8 : 2, color: Colors.white12),
+            Align(
+              alignment: widget.isVertical ? Alignment(0, -position) : Alignment(position, 0),
+              child: Container(
+                width: widget.isVertical ? 80 : 60, height: widget.isVertical ? 60 : 80,
+                decoration: BoxDecoration(
+                  color: AppConfig.accentColor, 
+                  borderRadius: BorderRadius.circular(10), 
+                  boxShadow: [BoxShadow(color: AppConfig.accentColor.withValues(alpha: 0.6), blurRadius: 10)]
+                ),
+                child: const Center(child: Icon(Icons.unfold_more, color: Colors.black87)),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+// --- APP SETTINGS SCREEN ---
+class AppSettingsScreen extends StatefulWidget {
+  const AppSettingsScreen({super.key});
+
+  @override
+  State<AppSettingsScreen> createState() => _AppSettingsScreenState();
+}
+
+class _AppSettingsScreenState extends State<AppSettingsScreen> {
+  final List<Color> bgColors = [
+    const Color(0xFF121212), Colors.blueGrey.shade900, Colors.deepPurple.shade900,
+    Colors.teal.shade900, Colors.brown.shade900, Colors.indigo.shade900,
+  ];
+
+  final List<Color> accentColors = [
+    Colors.lightBlueAccent, Colors.purpleAccent, Colors.greenAccent, 
+    Colors.amberAccent, Colors.redAccent, Colors.pinkAccent
+  ];
+
+  Future<void> _pickImage() async {
+    final ImagePicker picker = ImagePicker();
+    final XFile? image = await picker.pickImage(source: ImageSource.gallery);
+    if (image != null) {
+      setState(() => AppConfig.backgroundImagePath = image.path);
+      await AppConfig.save();
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: const Text("App Appearance", style: TextStyle(fontWeight: FontWeight.bold)), backgroundColor: Colors.transparent, elevation: 0),
+      body: ListView(
+        padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 10),
+        children: [
+          // Background Color Selection
+          const Text("Solid Background Colors", style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold, color: Colors.white70)),
+          const SizedBox(height: 15),
+          Wrap(
+            spacing: 15, runSpacing: 15,
+            children: bgColors.map((c) => GestureDetector(
+              onTap: () async {
+                setState(() {
+                  AppConfig.backgroundColor = c;
+                  AppConfig.backgroundImagePath = null;
+                });
+                await AppConfig.save();
+              },
+              child: AnimatedContainer(
+                duration: const Duration(milliseconds: 200),
+                width: 60, height: 60,
+                decoration: BoxDecoration(
+                  color: c, shape: BoxShape.circle,
+                  border: Border.all(color: (AppConfig.backgroundColor == c && AppConfig.backgroundImagePath == null) ? Colors.white : Colors.transparent, width: 3),
+                  boxShadow: (AppConfig.backgroundColor == c && AppConfig.backgroundImagePath == null) ? [BoxShadow(color: c, blurRadius: 15)] : []
+                )
+              )
+            )).toList()
+          ),
+          
+          const SizedBox(height: 35),
+          
+          // Image Background Selection
+          const Text("Custom Background Image", style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold, color: Colors.white70)),
+          const SizedBox(height: 15),
+          if (AppConfig.backgroundImagePath != null) ...[
+            Stack(
+              children: [
+                ClipRRect(
+                  borderRadius: BorderRadius.circular(15),
+                  child: Image.file(File(AppConfig.backgroundImagePath!), height: 180, width: double.infinity, fit: BoxFit.cover),
+                ),
+                Positioned(
+                  top: 10, right: 10,
+                  child: Container(
+                    decoration: BoxDecoration(color: Colors.black54, borderRadius: BorderRadius.circular(30)),
+                    child: IconButton(
+                      icon: const Icon(Icons.delete_outline, color: Colors.redAccent, size: 28),
+                      onPressed: () async {
+                        setState(() => AppConfig.backgroundImagePath = null);
+                        await AppConfig.save();
+                      },
+                    ),
+                  ),
+                )
+              ],
+            ),
+            const SizedBox(height: 15),
+          ],
+          ElevatedButton.icon(
+            style: ElevatedButton.styleFrom(backgroundColor: Colors.white10, padding: const EdgeInsets.all(18), side: const BorderSide(color: Colors.white24)),
+            onPressed: _pickImage,
+            icon: const Icon(Icons.image, color: Colors.white),
+            label: const Text("CHOOSE FROM GALLERY", style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, letterSpacing: 1.2)),
+          ),
+
+          const SizedBox(height: 40),
+
+          // Accent Color Selection
+          const Text("UI Accent Color", style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold, color: Colors.white70)),
+          const SizedBox(height: 15),
+          Wrap(
+            spacing: 15, runSpacing: 15,
+            children: accentColors.map((c) => GestureDetector(
+              onTap: () async {
+                setState(() => AppConfig.accentColor = c);
+                await AppConfig.save();
+              },
+              child: AnimatedContainer(
+                duration: const Duration(milliseconds: 200),
+                width: 60, height: 60,
+                decoration: BoxDecoration(
+                  color: c, shape: BoxShape.circle,
+                  border: Border.all(color: AppConfig.accentColor == c ? Colors.white : Colors.transparent, width: 3),
+                  boxShadow: AppConfig.accentColor == c ? [BoxShadow(color: c.withValues(alpha: 0.8), blurRadius: 15)] : []
+                )
+              )
+            )).toList()
+          ),
+          const SizedBox(height: 40),
+        ],
+      )
+    );
+  }
+}
+
+// --- ORIGINAL ROBOT SETTINGS SCREEN ---
+class SettingsScreen extends StatefulWidget {
+  const SettingsScreen({super.key});
+  @override
+  State<SettingsScreen> createState() => _SettingsScreenState();
+}
+
+class _SettingsScreenState extends State<SettingsScreen> {
+  String? selectedPreset;
+  final TextEditingController _presetNameController = TextEditingController();
+
+  @override
+  void initState() {
+    super.initState();
+    selectedPreset = RobotConfig.availablePresets.first;
+  }
+
+  @override
+  void dispose() {
+    _presetNameController.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: const Text("Robot Tuning")),
+      body: Center(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 700),
+          child: ListView(
+            padding: const EdgeInsets.symmetric(horizontal: 24.0, vertical: 20.0),
+            children: [
+              const Text("Category 1: Throttle (Straight Line)", style: TextStyle(fontSize: 22, fontWeight: FontWeight.bold, color: Colors.lightBlueAccent)),
+              const SizedBox(height: 10),
+              _buildSliderOption(title: "Slow Zone Speed", subtitle: "Flat speed in the middle 70% of joystick", value: RobotConfig.throttleSlow, min: 0.1, max: 1.0, divisions: 18, label: "${(RobotConfig.throttleSlow * 100).toInt()}%", onChanged: (val) => setState(() => RobotConfig.throttleSlow = val)),
+              _buildSliderOption(title: "Quick Zone Speed", subtitle: "Flat speed at joystick edges", value: RobotConfig.throttleFast, min: 0.1, max: 1.0, divisions: 18, label: "${(RobotConfig.throttleFast * 100).toInt()}%", onChanged: (val) => setState(() => RobotConfig.throttleFast = val)),
+              _buildSliderOption(title: "Left N20 Throttle Trim", subtitle: "Lower this if the bot drifts RIGHT when driving straight", value: RobotConfig.throttleTrimLeft, min: 0.5, max: 1.0, divisions: 20, label: "${(RobotConfig.throttleTrimLeft * 100).toInt()}%", onChanged: (val) => setState(() => RobotConfig.throttleTrimLeft = val)),
+              _buildSliderOption(title: "Right N20 Throttle Trim", subtitle: "Lower this if the bot drifts LEFT when driving straight", value: RobotConfig.throttleTrimRight, min: 0.5, max: 1.0, divisions: 20, label: "${(RobotConfig.throttleTrimRight * 100).toInt()}%", onChanged: (val) => setState(() => RobotConfig.throttleTrimRight = val)),
+              const Divider(height: 40),
+
+              const Text("Category 2: Steering (Turning)", style: TextStyle(fontSize: 22, fontWeight: FontWeight.bold, color: Colors.lightBlueAccent)),
+              const SizedBox(height: 10),
+              _buildSliderOption(title: "Slow Zone Turn Speed", subtitle: "Flat turn speed in the middle 70%", value: RobotConfig.steerSlow, min: 0.1, max: 1.0, divisions: 18, label: "${(RobotConfig.steerSlow * 100).toInt()}%", onChanged: (val) => setState(() => RobotConfig.steerSlow = val)),
+              _buildSliderOption(title: "Quick Zone Turn Speed", subtitle: "Flat turn speed at joystick edges", value: RobotConfig.steerFast, min: 0.1, max: 1.0, divisions: 18, label: "${(RobotConfig.steerFast * 100).toInt()}%", onChanged: (val) => setState(() => RobotConfig.steerFast = val)),
+              _buildSliderOption(title: "Left Turn Trim", subtitle: "Limit the power of the left motor during a spin", value: RobotConfig.turnTrimLeft, min: 0.5, max: 1.0, divisions: 20, label: "${(RobotConfig.turnTrimLeft * 100).toInt()}%", onChanged: (val) => setState(() => RobotConfig.turnTrimLeft = val)),
+              _buildSliderOption(title: "Right Turn Trim", subtitle: "Limit the power of the right motor during a spin", value: RobotConfig.turnTrimRight, min: 0.5, max: 1.0, divisions: 20, label: "${(RobotConfig.turnTrimRight * 100).toInt()}%", onChanged: (val) => setState(() => RobotConfig.turnTrimRight = val)),
+              SwitchListTile(contentPadding: EdgeInsets.zero, title: const Text("Invert Left Motor (Steering)", style: TextStyle(color: Colors.white70, fontWeight: FontWeight.bold)), subtitle: const Text("Reverse the left motor's direction only when turning", style: TextStyle(fontSize: 13, color: Colors.grey)), activeThumbColor: Colors.deepPurpleAccent, value: RobotConfig.invertTurnLeft, onChanged: (val) => setState(() => RobotConfig.invertTurnLeft = val)),
+              SwitchListTile(contentPadding: EdgeInsets.zero, title: const Text("Invert Right Motor (Steering)", style: TextStyle(color: Colors.white70, fontWeight: FontWeight.bold)), subtitle: const Text("Reverse the right motor's direction only when turning", style: TextStyle(fontSize: 13, color: Colors.grey)), activeThumbColor: Colors.deepPurpleAccent, value: RobotConfig.invertTurnRight, onChanged: (val) => setState(() => RobotConfig.invertTurnRight = val)),
+              const Divider(height: 40),
+
+              const Text("Category 3: Flipper Servo", style: TextStyle(fontSize: 22, fontWeight: FontWeight.bold, color: Colors.redAccent)),
+              const SizedBox(height: 10),
+              _buildSliderOption(title: "Retracted Position (Ticks)", subtitle: "Resting spot for the flipper arm", value: RobotConfig.weaponIdle, min: 200, max: 1200, divisions: 40, label: RobotConfig.weaponIdle.toInt().toString(), onChanged: (val) => setState(() => RobotConfig.weaponIdle = val)),
+              _buildSliderOption(title: "Fired Position (Ticks)", subtitle: "Maximum extension endpoint", value: RobotConfig.weaponActive, min: 200, max: 1200, divisions: 40, label: RobotConfig.weaponActive.toInt().toString(), onChanged: (val) => setState(() => RobotConfig.weaponActive = val)),
+              const Divider(height: 40),
+
+              const Text("Category 4: Advanced Hardware", style: TextStyle(fontSize: 22, fontWeight: FontWeight.bold, color: Colors.white)),
+              const SizedBox(height: 10),
+              SwitchListTile(contentPadding: EdgeInsets.zero, title: const Text("Invert Left Motor", style: TextStyle(color: Colors.white70, fontWeight: FontWeight.bold)), activeThumbColor: Colors.deepPurpleAccent, value: RobotConfig.invertLeft, onChanged: (val) => setState(() => RobotConfig.invertLeft = val)),
+              SwitchListTile(contentPadding: EdgeInsets.zero, title: const Text("Invert Right Motor", style: TextStyle(color: Colors.white70, fontWeight: FontWeight.bold)), activeThumbColor: Colors.deepPurpleAccent, value: RobotConfig.invertRight, onChanged: (val) => setState(() => RobotConfig.invertRight = val)),
+              SwitchListTile(contentPadding: EdgeInsets.zero, title: const Text("Swap N20 Motors", style: TextStyle(color: Colors.white70, fontWeight: FontWeight.bold)), subtitle: const Text("Exchange left and right motor outputs", style: TextStyle(fontSize: 13, color: Colors.grey)), activeThumbColor: Colors.deepPurpleAccent, value: RobotConfig.swapMotors, onChanged: (val) => setState(() => RobotConfig.swapMotors = val)),
+              _buildSliderOption(title: "Minimum Drive Power", subtitle: "Stall speed prevention limit", value: RobotConfig.minDrivePower, min: 0.0, max: 0.5, divisions: 10, label: "${(RobotConfig.minDrivePower * 100).toInt()}%", onChanged: (val) => setState(() => RobotConfig.minDrivePower = val)),
+              _buildSliderOption(title: "Diff. Turn Sensitivity", subtitle: "Multiplier for mixed turning arcs", value: RobotConfig.turnSensitivity, min: 0.5, max: 2.0, divisions: 15, label: RobotConfig.turnSensitivity.toStringAsFixed(2), onChanged: (val) => setState(() => RobotConfig.turnSensitivity = val)),
+              const Divider(height: 40),
+
+              const Text("Category 5: Active Braking", style: TextStyle(fontSize: 22, fontWeight: FontWeight.bold, color: Colors.orangeAccent)),
+              const SizedBox(height: 10),
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                title: const Text("Active Reverse Braking", style: TextStyle(color: Colors.white70, fontWeight: FontWeight.bold)),
+                subtitle: const Text("Pulse motors in reverse upon joystick release for instant stopping", style: TextStyle(fontSize: 13, color: Colors.grey)),
+                activeThumbColor: Colors.deepPurpleAccent,
+                value: RobotConfig.activeBraking,
+                onChanged: (val) => setState(() => RobotConfig.activeBraking = val),
+              ),
+              if (RobotConfig.activeBraking) ...[
+                _buildSliderOption(
+                  title: "Brake Pulse Power",
+                  subtitle: "Reverse motor power applied during the brake pulse",
+                  value: RobotConfig.brakePower,
+                  min: 0.1,
+                  max: 1.0,
+                  divisions: 18,
+                  label: "${(RobotConfig.brakePower * 100).toInt()}%",
+                  onChanged: (val) => setState(() => RobotConfig.brakePower = val),
+                ),
+                _buildSliderOption(
+                  title: "Brake Pulse Duration",
+                  subtitle: "How long the counter-pulse is active (milliseconds)",
+                  value: RobotConfig.brakeDurationMs,
+                  min: 20,
+                  max: 250,
+                  divisions: 23,
+                  label: "${RobotConfig.brakeDurationMs.toInt()} ms",
+                  onChanged: (val) => setState(() => RobotConfig.brakeDurationMs = val),
+                ),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text("Scale Power with Speed", style: TextStyle(color: Colors.white70, fontWeight: FontWeight.bold)),
+                  subtitle: const Text("Apply stronger braking when releasing from top speed, softer when slow", style: TextStyle(fontSize: 13, color: Colors.grey)),
+                  activeThumbColor: Colors.deepPurpleAccent,
+                  value: RobotConfig.brakeScaleWithSpeed,
+                  onChanged: (val) => setState(() => RobotConfig.brakeScaleWithSpeed = val),
+                ),
+              ],
+              const Divider(height: 40),
+
+              const Text("Category 6: Heading & Compass", style: TextStyle(fontSize: 22, fontWeight: FontWeight.bold, color: Colors.cyanAccent)),
+              const SizedBox(height: 10),
+              _buildSliderOption(
+                title: "Auto-Drive Speed",
+                subtitle: "Forward speed when pressing GO in Heading Mode",
+                value: RobotConfig.headingAutoSpeed,
+                min: 0.2,
+                max: 1.0,
+                divisions: 16,
+                label: "${(RobotConfig.headingAutoSpeed * 100).toInt()}%",
+                onChanged: (val) => setState(() => RobotConfig.headingAutoSpeed = val),
+              ),
+              _buildSliderOption(
+                title: "Turn P Gain (Kp)",
+                subtitle: "Proportional turn strength per degree of heading error",
+                value: RobotConfig.headingKp,
+                min: 0.002,
+                max: 0.040,
+                divisions: 38,
+                label: RobotConfig.headingKp.toStringAsFixed(3),
+                onChanged: (val) => setState(() => RobotConfig.headingKp = val),
+              ),
+              _buildSliderOption(
+                title: "Turn I Gain (Ki)",
+                subtitle: "Integral trim to overcome friction without steady-state error",
+                value: RobotConfig.headingKi,
+                min: 0.0,
+                max: 0.015,
+                divisions: 30,
+                label: RobotConfig.headingKi.toStringAsFixed(4),
+                onChanged: (val) => setState(() => RobotConfig.headingKi = val),
+              ),
+              _buildSliderOption(
+                title: "Damper D Gain (Kd)",
+                subtitle: "Damps angular velocity to prevent overshoot and oscillation",
+                value: RobotConfig.headingKd,
+                min: 0.0,
+                max: 0.025,
+                divisions: 25,
+                label: RobotConfig.headingKd.toStringAsFixed(3),
+                onChanged: (val) => setState(() => RobotConfig.headingKd = val),
+              ),
+              _buildSliderOption(
+                title: "Heading Deadband",
+                subtitle: "Stop turning when within this many degrees of target",
+                value: RobotConfig.headingDeadband,
+                min: 1.0,
+                max: 12.0,
+                divisions: 22,
+                label: "${RobotConfig.headingDeadband.toStringAsFixed(1)}°",
+                onChanged: (val) => setState(() => RobotConfig.headingDeadband = val),
+              ),
+              _buildSliderOption(
+                title: "Max Turn Power",
+                subtitle: "Cap turn authority to keep heading corrections smooth",
+                value: RobotConfig.headingMaxTurn,
+                min: 0.2,
+                max: 1.0,
+                divisions: 16,
+                label: "${(RobotConfig.headingMaxTurn * 100).toInt()}%",
+                onChanged: (val) => setState(() => RobotConfig.headingMaxTurn = val),
+              ),
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                title: const Text("Rotate in Place When Idle", style: TextStyle(color: Colors.white70, fontWeight: FontWeight.bold)),
+                subtitle: const Text("Keep the bot facing the target heading even when throttle is 0", style: TextStyle(fontSize: 13, color: Colors.grey)),
+                activeThumbColor: Colors.deepPurpleAccent,
+                value: RobotConfig.headingTurnInPlace,
+                onChanged: (val) => setState(() => RobotConfig.headingTurnInPlace = val),
+              ),
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                title: const Text("Invert BNO085 Heading", style: TextStyle(color: Colors.white70, fontWeight: FontWeight.bold)),
+                subtitle: const Text("Enable if the BNO085 IMU is mounted upside down", style: TextStyle(fontSize: 13, color: Colors.grey)),
+                activeThumbColor: Colors.deepPurpleAccent,
+                value: RobotConfig.invertHeading,
+                onChanged: (val) => setState(() => RobotConfig.invertHeading = val),
+              ),
+              const Divider(height: 40),
+              
+              Container(
+                padding: const EdgeInsets.all(16),
+                decoration: BoxDecoration(color: Colors.grey[900], borderRadius: BorderRadius.circular(10), border: Border.all(color: Colors.white24)),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text("Configuration Presets", style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold, color: Colors.white)),
+                    const SizedBox(height: 15),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: DropdownButton<String>(
+                            isExpanded: true, value: selectedPreset, dropdownColor: Colors.grey[850],
+                            items: RobotConfig.availablePresets.map((String preset) => DropdownMenuItem<String>(value: preset, child: Text(preset))).toList(),
+                            onChanged: (String? newValue) => setState(() => selectedPreset = newValue),
+                          ),
+                        ),
+                        const SizedBox(width: 15),
+                        ElevatedButton.icon(
+                          onPressed: () async {
+                            if (selectedPreset != null) {
+                              await RobotConfig.loadFromPrefs(selectedPreset!);
+                              setState(() {}); 
+                              if (!context.mounted) return;
+                              ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text("Loaded: $selectedPreset")));
+                            }
+                          },
+                          icon: const Icon(Icons.download), label: const Text("LOAD"),
+                        ),
+                      ],
+                    ),
+                    const Padding(padding: EdgeInsets.symmetric(vertical: 10), child: Divider(color: Colors.white24)),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: TextField(controller: _presetNameController, decoration: const InputDecoration(labelText: "New Preset Name", border: OutlineInputBorder(), isDense: true)),
+                        ),
+                        const SizedBox(width: 15),
+                        ElevatedButton.icon(
+                          style: ElevatedButton.styleFrom(backgroundColor: Colors.deepPurpleAccent),
+                          onPressed: () async {
+                            String name = _presetNameController.text.trim();
+                            if (name.isNotEmpty) {
+                              await RobotConfig.saveToPrefs(name);
+                              setState(() { selectedPreset = name; _presetNameController.clear(); });
+                              if (!context.mounted) return;
+                              ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text("Saved: $name")));
+                            }
+                          },
+                          icon: const Icon(Icons.save), label: const Text("SAVE AS"),
+                        ),
+                      ],
+                    )
+                  ],
+                ),
+              ),
+              const SizedBox(height: 20),
+              
+              ElevatedButton.icon(
+                style: ElevatedButton.styleFrom(backgroundColor: Colors.redAccent, padding: const EdgeInsets.all(16)),
+                onPressed: () async {
+                  final prefs = await SharedPreferences.getInstance();
+                  await prefs.remove('layout_tX');
+                  await prefs.remove('layout_tY');
+                  await prefs.remove('layout_sX');
+                  await prefs.remove('layout_sY');
+                  await prefs.remove('layout_wX');
+                  await prefs.remove('layout_wY');
+                  for (final k in ['throttle', 'weapon', 'steer']) {
+                    await prefs.remove('layout_scale_$k');
+                    await prefs.remove('layout_turns_$k');
+                  }
+                  if (!context.mounted) return;
+                  ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text("Layout UI Reset! Go back to see defaults.")));
+                  Navigator.pop(context, true); 
+                },
+                icon: const Icon(Icons.restore, color: Colors.white),
+                label: const Text("RESET UI LAYOUT TO DEFAULTS", style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, letterSpacing: 1.2)),
+              ),
+              const SizedBox(height: 40),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildSliderOption({
+    required String title, required String subtitle, required double value, 
+    required double min, required double max, required int divisions, required String label, required Function(double) onChanged
+  }) {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 12.0),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(title, style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: Colors.white70)),
+          const SizedBox(height: 2),
+          Text(subtitle, style: const TextStyle(fontSize: 13, color: Colors.grey)),
+          Row(
+            children: [
+              Expanded(
+                child: Slider(value: value, min: min, max: max, divisions: divisions, label: label, activeColor: Colors.deepPurpleAccent, onChanged: onChanged),
+              ),
+              SizedBox(width: 50, child: Text(label, style: const TextStyle(fontSize: 14, fontWeight: FontWeight.bold, color: Colors.deepPurpleAccent)))
+            ],
+          )
+        ],
+      ),
+    );
+  }
+}
