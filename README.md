@@ -41,7 +41,7 @@ The APK is written to `build/app/outputs/flutter-apk/app-release.apk`.
 
 1. Tap the **Bluetooth** icon and pick your robot.
 2. Open **⚙ → Robot Settings** to tune the drivetrain:
-   - Wheels spin the wrong way: use **Invert Left/Right Motor**.
+   - Wheels spin the wrong way: use **Invert Left/ssssRight Motor**.
    - Only turning is backwards: use **Invert Left/Right Motor (Steering)**.
    - Left and right are mixed up: turn on **Swap N20 Motors**.
    - The robot drifts when driving straight: lower the trim on the faster side.
